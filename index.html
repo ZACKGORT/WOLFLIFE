@@ -381,6 +381,29 @@
     @media (pointer: coarse) { #title .k { display: none; } #title .t { display: inline; } }
     @media (max-width: 420px) { #title .card { padding: 24px 20px 20px; } }
     @media (prefers-reduced-motion: reduce) { #title .card { animation: none; } }
+
+    /* ---- Floating thumb stick (ported from skate.html) ----
+       Touch the left half and the base appears under the thumb; it follows the thumb past full deflection,
+       so travel never runs out. On release it returns to its resting spot. */
+    #joy { width: var(--joyS); height: var(--joyS); }
+    #joy.float {
+      left: 0; top: 0; bottom: auto; will-change: transform;
+      margin: calc(var(--joyS) / -2) 0 0 calc(var(--joyS) / -2);
+    }
+    #joy.float .lbl { opacity: 0; }
+    @media (max-width: 600px), (pointer: coarse) {
+      /* left thumb = stick, right thumb = WOOF / pee (zen goes back up top) */
+      #joy { left: max(14px, env(safe-area-inset-left)); bottom: var(--joyB); opacity: 0.9; transition: opacity 0.15s; }
+      #joy.float { left: 0; bottom: auto; opacity: 1; }
+      #barkBtn, #peeBtn { left: auto; right: max(12px, env(safe-area-inset-right)); }
+      #barkBtn { bottom: var(--joyB); }
+      #peeBtn { bottom: calc(var(--joyB) + var(--btnH) + 12px); }
+      #zenBtn, body.zen #zenBtn {
+        left: auto; transform: none; bottom: auto;
+        right: max(10px, env(safe-area-inset-right)); top: calc(var(--top) + 46px);
+      }
+      body.zen #zenBtn { top: var(--top); }
+    }
   </style>
 </head>
 <body>
@@ -519,7 +542,7 @@ const canvas = document.getElementById('c');
 const hint = document.getElementById('hint');
 if (window.matchMedia && window.matchMedia('(pointer: coarse)').matches) {
   // touch devices: no keyboard / right-click wording
-  hint.textContent = "Herd every sheep into the pen · Joystick to steer · Drag to paint Wolfie's path · Tap a flower to sniff it for a photo · Tap WOOF to bark · tap 💧 to pee, hold it for 💩";
+  hint.textContent = "Herd every sheep into the pen · Touch & drag on the left to steer · Drag on the right to paint Wolfie's path · Tap a flower to sniff it for a photo · Tap WOOF to bark · tap 💧 to pee, hold it for 💩";
   document.querySelector('#peeBtn .hint').textContent = 'tap · hold 💩';
   document.querySelector('#barkBtn .hint').textContent = 'tap';
   document.getElementById('peeBtn').setAttribute('aria-label', 'Pee pee');
@@ -2212,8 +2235,16 @@ function findTouch(list, id) {
 }
 window.addEventListener('touchstart', e => {
   ensureAudio();
-  if (isGameUiTarget(e.target)) return;
+  const onJoy = e.target instanceof Element && !!e.target.closest('#joy');
+  if (isGameUiTarget(e.target) && !onJoy) return;
   e.preventDefault();
+  if (!joy.active) {   // left thumb: floating stick (the right side keeps painting paths)
+    for (let i = 0; i < e.changedTouches.length; i++) {
+      const jt = e.changedTouches[i];
+      if (onJoy || joyInZone(jt.clientX, jt.clientY)) { joyFloatStart(jt); return; }
+    }
+  }
+  if (onJoy) return;
   if (paintTouchId !== null) return;
   mouse.visible = false;
   cursorEl.style.display = 'none';
@@ -2226,6 +2257,10 @@ window.addEventListener('touchstart', e => {
   if (p) startPathPaint(p);
 }, { passive: false });
 window.addEventListener('touchmove', e => {
+  if (joy.floating) {
+    const jt = findTouch(e.changedTouches, joy.touchId);
+    if (jt) { e.preventDefault(); joyFloatMove(jt); }
+  }
   if (!drawingPath || paintTouchId === null) return;
   const t = findTouch(e.changedTouches, paintTouchId);
   if (!t) return;
@@ -2235,6 +2270,7 @@ window.addEventListener('touchmove', e => {
   if (p) samplePathPoint(p);
 }, { passive: false });
 window.addEventListener('touchend', e => {
+  if (joy.floating && findTouch(e.changedTouches, joy.touchId)) joyFloatEnd();
   if (paintTouchId === null) return;
   const t = findTouch(e.changedTouches, paintTouchId);
   if (!t) return;
@@ -2247,6 +2283,7 @@ window.addEventListener('touchend', e => {
   mouse.left = false;
 }, { passive: false });
 window.addEventListener('touchcancel', e => {
+  if (joy.floating && findTouch(e.changedTouches, joy.touchId)) joyRelease();
   if (paintTouchId === null) return;
   if (!findTouch(e.changedTouches, paintTouchId)) return;
   paintTouchId = null;
@@ -2275,22 +2312,27 @@ peeBtn.addEventListener('pointerup', e => { e.preventDefault(); releasePoo(); })
 peeBtn.addEventListener('pointercancel', () => cancelPooCharge());
 
 // ---------- Joystick ----------
+// Ported from skate.html's thumb stick.
+//   Touch: floating stick. Put a thumb anywhere on the left half and the base appears under it; the base is
+//          dragged along behind the thumb past full deflection, so travel never runs out. A quick tap in the
+//          zone still counts as a tap on the field (sniff a flower, set a stop).
+//   Mouse: drag the resting base.
 // joy.x / joy.y: unit heading in screen space (+y = down). joy.mag: 0..1 analog push after dead zone.
-const joy = { x: 0, y: 0, mag: 0, active: false, id: null };
+const joy = { x: 0, y: 0, mag: 0, active: false, id: null, floating: false, touchId: null,
+              ox: 0, oy: 0, sx: 0, sy: 0, t0: 0, moved: 0, committed: false };
 const joyEl = document.getElementById('joy');
 const joyKnob = joyEl.querySelector('.knob');
 const joyPaw = joyEl.querySelector('.paw');
 const joyArc = joyEl.querySelector('.arc');
 const JOY_DEAD = 0.14;
+const JOY_TRAVEL = 54;                                   // px of thumb travel for full deflection (floating stick)
 const joyVis = { px: 0, py: 0, vx: 0, vy: 0, ang: 0 };   // knob offset (in travel-radius units), spring-animated
-if (window.matchMedia && window.matchMedia('(pointer: coarse)').matches) joyEl.querySelector('.lbl').textContent = 'drag to steer';
+if (window.matchMedia && window.matchMedia('(pointer: coarse)').matches) joyEl.querySelector('.lbl').textContent = 'touch & drag to steer';
 
+function buzz(ms) { try { if (navigator.vibrate) navigator.vibrate(ms); } catch (_) {} }
 function joyRadius() { return Math.max(20, joyEl.clientWidth / 2 - joyKnob.offsetWidth / 2 - 3); }
-function joyFromPointer(e) {
-  const r = joyEl.getBoundingClientRect();
-  const R = joyRadius();
-  const dx = (e.clientX - (r.left + r.width / 2)) / R;
-  const dy = (e.clientY - (r.top + r.height / 2)) / R;
+// dx, dy: pointer offset from the stick centre, in travel-radius units
+function joyApply(dx, dy) {
   const len = Math.hypot(dx, dy) || 1e-6;
   const cl = Math.min(len, 1);
   joyVis.px = (dx / len) * cl; joyVis.py = (dy / len) * cl;
@@ -2299,21 +2341,72 @@ function joyFromPointer(e) {
   joy.x = dx / len; joy.y = dy / len;
   joy.mag = Math.pow((cl - JOY_DEAD) / (1 - JOY_DEAD), 1.1);
 }
-function joyRelease() {
-  joy.active = false; joy.id = null; joy.x = joy.y = joy.mag = 0;
-  joyEl.classList.remove('active');
+function joyFromPointer(e) {   // mouse: anchored at the resting base
+  const r = joyEl.getBoundingClientRect();
+  const R = joyRadius();
+  joyApply((e.clientX - (r.left + r.width / 2)) / R, (e.clientY - (r.top + r.height / 2)) / R);
 }
+function joyRelease() {
+  joy.active = false; joy.id = null; joy.floating = false; joy.touchId = null;
+  joy.x = joy.y = joy.mag = 0;
+  joyEl.classList.remove('active', 'float');
+  joyEl.style.transform = '';
+}
+
+// ---- floating touch stick ----
+function joyInZone(x, y) { return x < innerWidth * 0.52 && y > innerHeight * 0.2; }
+function joyPlace() { joyEl.style.transform = `translate(${joy.ox}px, ${joy.oy}px)`; }
+function joyFloatStart(t) {
+  joy.active = true; joy.floating = true; joy.touchId = t.identifier;
+  joy.ox = joy.sx = t.clientX; joy.oy = joy.sy = t.clientY;
+  joy.t0 = performance.now(); joy.moved = 0; joy.committed = false;
+  joyEl.classList.add('float', 'active', 'used');
+  joyPlace();
+  buzz(6);
+  joyFloatMove(t);
+}
+function joyFloatMove(t) {
+  joy.moved = Math.max(joy.moved, Math.hypot(t.clientX - joy.sx, t.clientY - joy.sy));
+  // A resting thumb is a possible tap: hold the stick at zero until it clearly moves or lingers.
+  if (!joy.committed) {
+    if (joy.moved < 10 && performance.now() - joy.t0 < 260) { joyApply(0, 0); return; }
+    joy.committed = true;
+  }
+  let dx = t.clientX - joy.ox, dy = t.clientY - joy.oy;
+  const d = Math.hypot(dx, dy);
+  if (d > JOY_TRAVEL) {                                   // drag the anchor along with the thumb
+    const k = (d - JOY_TRAVEL) / d;
+    joy.ox += dx * k; joy.oy += dy * k;
+    dx = t.clientX - joy.ox; dy = t.clientY - joy.oy;
+    joyPlace();
+  }
+  joyApply(dx / JOY_TRAVEL, dy / JOY_TRAVEL);
+}
+function joyFloatEnd() {
+  const tap = !joy.committed && joy.moved < 10 && performance.now() - joy.t0 < 260;
+  const x = joy.sx, y = joy.sy;
+  joyRelease();
+  if (!tap) return;
+  const p = pickGround(x, y);                             // quick tap: behave like a tap on the field
+  if (!p) return;
+  mouse.x = x; mouse.y = y;
+  drawStartClient = { x, y };
+  startPathPaint(p);
+  finishPathPaint(p);
+}
+
+// ---- mouse drag on the resting base (touch is handled by the touch listeners below) ----
 joyEl.addEventListener('pointerdown', e => {
-  if (joy.active) return;
+  if (e.pointerType === 'touch' || joy.active) return;
   e.preventDefault(); ensureAudio();
   joy.active = true; joy.id = e.pointerId;
   try { joyEl.setPointerCapture(e.pointerId); } catch (_) {}
   joyEl.classList.add('active', 'used');
   joyFromPointer(e);
 });
-joyEl.addEventListener('pointermove', e => { if (joy.active && e.pointerId === joy.id) { e.preventDefault(); joyFromPointer(e); } });
+joyEl.addEventListener('pointermove', e => { if (joy.active && !joy.floating && e.pointerId === joy.id) { e.preventDefault(); joyFromPointer(e); } });
 ['pointerup', 'pointercancel', 'lostpointercapture'].forEach(ev =>
-  joyEl.addEventListener(ev, e => { if (joy.active && e.pointerId === joy.id) joyRelease(); }));
+  joyEl.addEventListener(ev, e => { if (joy.active && !joy.floating && e.pointerId === joy.id) joyRelease(); }));
 window.addEventListener('blur', joyRelease);
 joyEl.addEventListener('contextmenu', e => e.preventDefault());
 
